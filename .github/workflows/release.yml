@@ -1,0 +1,54 @@
+# Builds the language server that the extension downloads.
+# Asset names must match the ones constructed in `src/lib.rs`.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc, asset: windows-x86_64 }
+          - { runner: windows-latest, target: aarch64-pc-windows-msvc, asset: windows-aarch64 }
+          - { runner: macos-latest, target: aarch64-apple-darwin, asset: macos-aarch64 }
+          - { runner: macos-latest, target: x86_64-apple-darwin, asset: macos-x86_64 }
+          - { runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, asset: linux-x86_64 }
+          - { runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, asset: linux-aarch64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      BIN_DIR: target/${{ matrix.target }}/release
+      NAME: streamerbot-csharp-lsp
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - run: cargo build --locked --release -p streamerbot-csharp-lsp --target ${{ matrix.target }}
+      - name: Package (zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive "$env:BIN_DIR/$env:NAME.exe" "$env:NAME-${{ matrix.asset }}.zip"
+      - name: Package (tar.gz)
+        if: runner.os != 'Windows'
+        run: tar -czf "$NAME-${{ matrix.asset }}.tar.gz" -C "$BIN_DIR" "$NAME"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: streamerbot-csharp-lsp-*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" streamerbot-csharp-lsp-* --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

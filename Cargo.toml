@@ -1,0 +1,16 @@
+[workspace]
+members = ["server"]
+
+# The Zed extension itself, which Zed compiles to WebAssembly.
+# The language server it launches is the native binary in `server/`.
+[package]
+name = "streamerbot-csharp-zed-extension"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7.0"

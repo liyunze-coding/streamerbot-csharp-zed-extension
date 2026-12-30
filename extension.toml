@@ -1,0 +1,17 @@
+id = "streamerbot-csharp"
+name = "Streamer.bot C#"
+version = "0.1.0"
+schema_version = 1
+authors = ["RythonDev <50455574+liyunze-coding@users.noreply.github.com>"]
+description = "Snippets, templates, project files and CPH documentation for writing Streamer.bot C#"
+repository = "https://github.com/liyunze-coding/streamerbot-csharp-zed-extension"
+snippets = ["./snippets/csharp.json"]
+
+# Runs alongside Roslyn (from the "C#" extension), which provides IntelliSense.
+[language_servers.streamerbot-csharp-lsp]
+name = "Streamer.bot C#"
+languages = ["CSharp", "C# Project File"]
+
+[language_servers.streamerbot-csharp-lsp.language_ids]
+"CSharp" = "csharp"
+"C# Project File" = "xml"
