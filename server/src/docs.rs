@@ -48,8 +48,14 @@ struct CachedFile {
 }
 
 #[derive(Default)]
+struct State {
+    cache: Cache,
+    methods: Vec<MethodCompletion>,
+}
+
+#[derive(Default)]
 pub struct Docs {
-    cache: RwLock<Cache>,
+    state: RwLock<State>,
     started: AtomicBool,
 }
 
@@ -75,9 +81,19 @@ struct TreeItem {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct FrontMatter {
+    name: Yaml,
     description: Yaml,
     parameters: Option<Vec<Parameter>>,
     example: Yaml,
+    deprecated: Yaml,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MethodCompletion {
+    pub name: String,
+    pub path: String,
+    pub detail: String,
+    pub deprecated: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -89,6 +105,11 @@ struct Parameter {
 }
 
 impl Docs {
+    fn set_cache(&self, cache: Cache) {
+        let methods = index_methods(&cache);
+        *self.state.write().unwrap() = State { cache, methods };
+    }
+
     /// Loads the cached docs, then refreshes them in the background. Only the first call acts.
     pub fn start(self: &Arc<Self>) {
         if self.started.swap(true, Ordering::Relaxed) {
@@ -98,7 +119,7 @@ impl Docs {
             .and_then(|path| fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         {
-            *self.cache.write().unwrap() = cache;
+            self.set_cache(cache);
         }
         let docs = self.clone();
         thread::spawn(move || {
@@ -109,7 +130,7 @@ impl Docs {
     }
 
     fn update(&self) -> Result<(), Error> {
-        let mut cache = self.cache.read().unwrap().clone();
+        let mut cache = self.state.read().unwrap().cache.clone();
         if now().saturating_sub(cache.checked_at) < CHECK_INTERVAL_SECS {
             return Ok(());
         }
@@ -133,7 +154,7 @@ impl Docs {
             cache.checked_at = now();
         }
 
-        *self.cache.write().unwrap() = cache.clone();
+        self.set_cache(cache.clone());
         if let Some(path) = cache_file() {
             save(&path, &cache)?;
         }
@@ -142,13 +163,73 @@ impl Docs {
 
     /// Markdown documentation for `CPH.<method>`.
     pub fn hover(&self, method: &str) -> Option<String> {
-        let cache = self.cache.read().unwrap();
+        let state = self.state.read().unwrap();
         let wanted = method.to_lowercase();
-        let (path, file) = cache.files.iter().find(|(path, _)| {
+        let (path, file) = state.cache.files.iter().find(|(path, _)| {
             path.starts_with(METHODS_DIR) && method_key(path).is_some_and(|key| key == wanted)
         })?;
-        Some(render(&cache, path, &file.text))
+        Some(render(&state.cache, path, &file.text))
     }
+
+    /// Markdown documentation for a cached doc `path` (e.g. `3.methods/core/actions/action-exists.md`).
+    pub fn hover_path(&self, path: &str) -> Option<String> {
+        let state = self.state.read().unwrap();
+        let file = state.cache.files.get(path)?;
+        Some(render(&state.cache, path, &file.text))
+    }
+
+    /// All cached `CPH.*` methods for completion.
+    pub fn completions(&self) -> Vec<MethodCompletion> {
+        self.state.read().unwrap().methods.clone()
+    }
+}
+
+fn index_methods(cache: &Cache) -> Vec<MethodCompletion> {
+    let mut methods: Vec<_> = cache
+        .files
+        .iter()
+        .filter(|(path, _)| path.starts_with(METHODS_DIR) && !path.contains(".navigation"))
+        .filter_map(|(path, file)| {
+            let (yaml, _) = split_front_matter(path, &file.text);
+            let front: FrontMatter = serde_yaml_ng::from_str(&yaml).ok()?;
+            let name = yaml_text(&front.name);
+            if name.is_empty() {
+                return None;
+            }
+            let params: Vec<_> = front
+                .parameters
+                .iter()
+                .flatten()
+                .map(|p| yaml_text(&p.name))
+                .filter(|p| !p.is_empty())
+                .collect();
+            let detail = if !params.is_empty() {
+                format!("CPH.{name}({})", params.join(", "))
+            } else {
+                method_category(path).unwrap_or_else(|| format!("CPH.{name}"))
+            };
+            let deprecated = match &front.deprecated {
+                Yaml::Null => false,
+                Yaml::Bool(value) => *value,
+                other => !yaml_text(other).is_empty(),
+            };
+            Some(MethodCompletion {
+                name,
+                path: path.clone(),
+                detail,
+                deprecated,
+            })
+        })
+        .collect();
+    methods.sort_by(|a, b| a.name.cmp(&b.name));
+    methods
+}
+
+/// `3.methods/core/actions/action-exists.md` -> `Some("core/actions")`
+fn method_category(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(METHODS_DIR)?.strip_prefix('/')?;
+    let (category, _) = rest.rsplit_once('/')?;
+    (!category.is_empty()).then(|| category.to_string())
 }
 
 /// Fetches changed files of one directory. Returns whether every download succeeded.
@@ -391,17 +472,65 @@ mod tests {
 
     fn docs(files: &[(&str, &str)]) -> Docs {
         let docs = Docs::default();
-        docs.cache.write().unwrap().files = files
-            .iter()
-            .map(|(path, text)| {
-                let file = CachedFile {
-                    sha: String::new(),
-                    text: text.to_string(),
-                };
-                (path.to_string(), file)
-            })
-            .collect();
+        let cache = Cache {
+            files: files
+                .iter()
+                .map(|(path, text)| {
+                    let file = CachedFile {
+                        sha: String::new(),
+                        text: text.to_string(),
+                    };
+                    (path.to_string(), file)
+                })
+                .collect(),
+            ..Default::default()
+        };
+        docs.set_cache(cache);
         docs
+    }
+
+    #[test]
+    fn indexes_method_completions() {
+        let docs = docs(&[
+            (
+                "3.methods/.navigation.yml",
+                "title: C# Methods\n",
+            ),
+            (
+                "3.methods/0.index.yml",
+                "title: Index\n",
+            ),
+            (
+                "3.methods/core/actions/action-exists.md",
+                "---\nname: ActionExists\ndescription: Check if an action exists\n---\n",
+            ),
+            (
+                "3.methods/core/globals/get-user-var.md",
+                "---\nname: GetUserVar\ndeprecated: 0.2.0\nparameters:\n  - name: varName\n  - name: persisted\n---\n",
+            ),
+        ]);
+        let completions = docs.completions();
+        assert_eq!(
+            completions,
+            vec![
+                MethodCompletion {
+                    name: "ActionExists".into(),
+                    path: "3.methods/core/actions/action-exists.md".into(),
+                    detail: "core/actions".into(),
+                    deprecated: false,
+                },
+                MethodCompletion {
+                    name: "GetUserVar".into(),
+                    path: "3.methods/core/globals/get-user-var.md".into(),
+                    detail: "CPH.GetUserVar(varName, persisted)".into(),
+                    deprecated: true,
+                },
+            ]
+        );
+        let hover = docs
+            .hover_path("3.methods/core/actions/action-exists.md")
+            .unwrap();
+        assert!(hover.contains("Check if an action exists"));
     }
 
     #[test]
@@ -446,8 +575,10 @@ mod tests {
     fn live_docs_parse() {
         let docs = Docs::default();
         docs.update().unwrap();
-        let cache = docs.cache.read().unwrap();
+        let state = docs.state.read().unwrap();
+        let cache = &state.cache;
         assert!(cache.files.len() > 200);
+        assert!(state.methods.len() > 200);
         let mut failures = Vec::new();
         for (path, file) in &cache.files {
             let (yaml, _) = split_front_matter(path, &file.text);
@@ -456,7 +587,7 @@ mod tests {
             {
                 failures.push(format!("{path}: {err}"));
             }
-            let rendered = render(&cache, path, &file.text);
+            let rendered = render(cache, path, &file.text);
             if rendered.contains("\n::") || rendered.contains("{lang") {
                 failures.push(format!("{path}: leftover component\n{rendered}"));
             }

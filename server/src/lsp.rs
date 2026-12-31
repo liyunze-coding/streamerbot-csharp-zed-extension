@@ -1,4 +1,4 @@
-//! The language server: CPH hovers, folding ranges and Streamer.bot code actions.
+//! The language server: CPH completions, hovers, folding ranges and Streamer.bot code actions.
 
 use std::{
     collections::HashMap,
@@ -110,6 +110,10 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error + Send + Sync>> {
         json!({
             "capabilities": {
                 "textDocumentSync": 1,
+                "completionProvider": {
+                    "triggerCharacters": ["."],
+                    "resolveProvider": true,
+                },
                 "hoverProvider": true,
                 "foldingRangeProvider": true,
                 "codeActionProvider": { "codeActionKinds": ["quickfix"] },
@@ -183,6 +187,10 @@ impl Server {
         let uri = params["textDocument"]["uri"].as_str().unwrap_or_default();
         let text = self.documents.get(uri).map(String::as_str);
         let result = match method.as_str() {
+            "textDocument/completion" => {
+                text.and_then(|text| self.completion(text, &params["position"]))
+            }
+            "completionItem/resolve" => Some(self.resolve_completion(params)),
             "textDocument/hover" => text.and_then(|text| self.hover(text, &params["position"])),
             "textDocument/foldingRange" => text.map(folding_ranges),
             "textDocument/codeAction" => text.map(|text| self.code_actions(uri, text)),
@@ -217,6 +225,9 @@ impl Server {
             _ => return,
         };
         if let Some(text) = text.as_str() {
+            if notification.method == "textDocument/didOpen" && text.contains("CPH") {
+                self.docs.start();
+            }
             self.documents.insert(uri.to_string(), text.to_string());
         }
     }
@@ -228,6 +239,51 @@ impl Server {
         {
             self.client.run(&task, Path::new(install));
         }
+    }
+
+    fn completion(&self, text: &str, position: &Value) -> Option<Value> {
+        let line_number = position["line"].as_u64()?;
+        let line = text.lines().nth(line_number as usize)?;
+        let (start, end) = cph_completion_at(line, position["character"].as_u64()? as usize)?;
+        self.docs.start();
+        let range = json!({
+            "start": { "line": line_number, "character": start },
+            "end": { "line": line_number, "character": end },
+        });
+        let methods = self.docs.completions();
+        let is_incomplete = methods.is_empty();
+        let items: Vec<_> = methods
+            .into_iter()
+            .map(|method| {
+                let mut item = json!({
+                    "label": method.name,
+                    "kind": 2, // Method
+                    "detail": method.detail,
+                    "textEdit": {
+                        "range": range,
+                        "newText": method.name,
+                    },
+                    "data": method.path,
+                });
+                if method.deprecated {
+                    item["tags"] = json!([1]); // Deprecated
+                }
+                item
+            })
+            .collect();
+        Some(json!({
+            "isIncomplete": is_incomplete,
+            "items": items,
+        }))
+    }
+
+    fn resolve_completion(&self, mut item: Value) -> Value {
+        if let Some(path) = item["data"].as_str()
+            && let Some(docs) = self.docs.hover_path(path)
+        {
+            item["documentation"] = json!({ "kind": "markdown", "value": docs });
+        }
+        item
     }
 
     fn hover(&self, text: &str, position: &Value) -> Option<Value> {
@@ -387,6 +443,30 @@ fn full_range(text: &str) -> Value {
     })
 }
 
+fn utf16_to_byte_offset(line: &str, utf16_col: usize) -> usize {
+    let mut col = 0;
+    for (byte_idx, ch) in line.char_indices() {
+        if col >= utf16_col {
+            return byte_idx;
+        }
+        col += ch.len_utf16();
+    }
+    line.len()
+}
+
+/// Finds the UTF-16 replacement range for a `CPH.<prefix>` completion at `character`.
+fn cph_completion_at(line: &str, character: usize) -> Option<(usize, usize)> {
+    static COMPLETION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bCPH\s*\??\.\s*([A-Za-z_]\w*)?$").unwrap());
+    let byte_end = utf16_to_byte_offset(line, character);
+    let before = &line[..byte_end];
+    let captures = COMPLETION.captures(before)?;
+    let byte_start = captures.get(1).map_or(byte_end, |m| m.start());
+    let start = line[..byte_start].encode_utf16().count();
+    let end = before.encode_utf16().count();
+    Some((start, end))
+}
+
 /// Finds `Method` in `CPH.Method` at a UTF-16 column, with the method's UTF-16 range.
 fn cph_method_at(line: &str, character: usize) -> Option<(String, usize, usize)> {
     static CALL: LazyLock<Regex> =
@@ -435,6 +515,32 @@ fn folding_ranges(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_cph_completions() {
+        let col = |line: &str, needle: &str| {
+            line[..line.find(needle).unwrap()].encode_utf16().count()
+        };
+        let end = |line: &str| line.encode_utf16().count();
+
+        assert_eq!(cph_completion_at("CPH.", 4), Some((4, 4)));
+        assert_eq!(cph_completion_at("CPH.Action", 10), Some((4, 10)));
+        assert_eq!(cph_completion_at("CPH?.Action", 11), Some((5, 11)));
+        assert_eq!(
+            cph_completion_at("CPH.LogInfo(CPH.Get", 19),
+            Some((16, 19))
+        );
+
+        let unicode = "var é = \"😀\"; CPH.Action";
+        assert_eq!(
+            cph_completion_at(unicode, end(unicode)),
+            Some((col(unicode, "Action"), end(unicode)))
+        );
+
+        assert_eq!(cph_completion_at("MyCPH.Action", 12), None);
+        assert_eq!(cph_completion_at("CPH.ActionExists(", 17), None);
+        assert_eq!(cph_completion_at("CPH", 3), None);
+    }
 
     #[test]
     fn finds_cph_methods() {
