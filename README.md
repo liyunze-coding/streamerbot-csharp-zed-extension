@@ -1,8 +1,17 @@
 # Streamer.bot C# for Zed
 
+![Rust](https://img.shields.io/badge/rust-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white)
+![Zed](https://img.shields.io/badge/zed-%23FFFFFF.svg?style=for-the-badge&logo=zedindustries&logoColor=black)
+![C#](https://img.shields.io/badge/c%23-%239179E4.svg?style=for-the-badge)
+![Streamer.Bot](https://img.shields.io/badge/streamer.bot-%239D5DE6.svg?style=for-the-badge)
+
 A [Zed](https://zed.dev) extension for writing [Streamer.bot](https://streamer.bot) C# actions with hover documentation, snippets, project scaffolding, file templates, and preprocessor folding.
 
 It runs alongside Zed's official **C#** extension (Roslyn), which provides C# IntelliSense and autocomplete against your local Streamer.bot DLLs.
+
+## Demo
+
+![Zed extension demo](./media/sb-zed-demo.gif)
 
 ## Features
 
@@ -160,4 +169,3 @@ GitHub release binaries for `streamerbot-csharp-lsp` are built automatically by 
 ## Credits
 
 Inspired by and adapted from [FajitaOfTreason/streamer-bot-csharp](https://github.com/FajitaOfTreason/streamer-bot-csharp/) (the Streamer.bot C# extension for Visual Studio Code), including its project template, snippets, and C# documentation hover workflow.
-
